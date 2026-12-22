@@ -43,7 +43,6 @@ from layout import (
 from layout.tensor_engine import TensorEngine
 from layout.tile_io import copy_sram_to_dram
 from max.gpu.memory import fence_async_view_proxy
-from std.collections import OptionalReg
 from layout.swizzle import Swizzle
 from max.gpu import lane_id
 from max.gpu.globals import WARP_SIZE, WARPGROUP_SIZE
@@ -722,8 +721,8 @@ struct RegisterToGMemWriter[
     ]
     var dst: Self.DstType
     var num_m_mmas: Int
-    var tile_coords: Optional[TileCoordinates]
-    var max_row: OptionalReg[UInt32]
+    var tile_coords: TileCoordinates
+    var max_row: UInt32
 
     @inline(.always)
     def __init__(
@@ -731,8 +730,8 @@ struct RegisterToGMemWriter[
         dst: Self.DstType,
         warp_group_thread_idx: Int,
         num_m_mmas: Int,
-        tile_coords: Optional[TileCoordinates] = None,
-        max_row: OptionalReg[UInt32] = None,
+        tile_coords: TileCoordinates,
+        max_row: UInt32,
     ):
         """Initialize the register-to-global-memory writer.
 
@@ -740,8 +739,8 @@ struct RegisterToGMemWriter[
             dst: Destination tensor in global memory.
             warp_group_thread_idx: Thread index within the warp group.
             num_m_mmas: Number of MMA tiles in M dimension.
-            tile_coords: Optional tile coordinates for epilogue processing.
-            max_row: Optional maximum valid M coordinate (for epilogue).
+            tile_coords: Position of `dst` within the whole output.
+            max_row: Number of rows (M) in the whole output.
         """
         # Store destination tensor
         self.dst = dst
@@ -878,9 +877,7 @@ struct RegisterToGMemWriter[
         var warp_coords_base = Coord(
             Int(warp_tile_coords[0]), Int(warp_tile_coords[1])
         )
-        var warp_coords = self.tile_coords.unsafe_value().adjust(
-            warp_coords_base
-        )
+        var warp_coords = self.tile_coords.adjust(warp_coords_base)
 
         # Distribute fragments across threads
         var c_reg_frag = c_reg_tile.vectorize[1, 2]()
@@ -896,7 +893,7 @@ struct RegisterToGMemWriter[
             gmem_offset_coords[0] + Int(warp_coords[0]),
             gmem_offset_coords[1] + Int(warp_coords[1]),
         )
-        var max_row = self.max_row.value()
+        var max_row = self.max_row
 
         comptime num_vecs = type_of(gmem_frag).LayoutType.static_product
 
@@ -1021,8 +1018,7 @@ struct RegisterToGMemWriter[
         var warp_tile_coords = Coord(
             Int(warp_tile_coords_raw[0]), Int(warp_tile_coords_raw[1])
         )
-        if case .some(tile_coords) = self.tile_coords:
-            warp_tile_coords = tile_coords.adjust(warp_tile_coords)
+        warp_tile_coords = self.tile_coords.adjust(warp_tile_coords)
 
         # Process fragment matrices
         comptime for m_frag, n_frag in std.itertools.product(
@@ -1037,22 +1033,22 @@ struct RegisterToGMemWriter[
             var frag_col = n_frag if not Self.swapAB else m_frag
             var frag_mat_gmem = warp_tile.tile[8, 8](frag_row, frag_col)
 
-            # Get runtime output bounds from the destination TileTensor.
-            var max_row = UInt32(self.dst.dim[0]())
-            var max_col = UInt32(self.dst.dim[1]())
+            # Bounds of the whole output, not of the destination tile.
+            var max_row = self.max_row
+            var max_col = UInt32(Self.N)
 
             comptime for i in range(2):
-                # Bounds check coordinates
+                # Bounds check coordinates, within the whole output
                 # For normal: row = lane_row, col = lane_col * 2 + i
                 # For swapAB: row = lane_col * 2 + i, col = lane_row (transposed)
                 var lane_row_idx = self.thread_info.lane_row
                 var lane_col_idx = self.thread_info.lane_col * 2 + UInt32(i)
-                var check_row = (
-                    lane_row_idx if not Self.swapAB else lane_col_idx
-                )
-                var check_col = (
-                    lane_col_idx if not Self.swapAB else lane_row_idx
-                )
+                var check_row = UInt32(
+                    Int(warp_tile_coords[0]) + frag_row * 8
+                ) + (lane_row_idx if not Self.swapAB else lane_col_idx)
+                var check_col = UInt32(
+                    Int(warp_tile_coords[1]) + frag_col * 8
+                ) + (lane_col_idx if not Self.swapAB else lane_row_idx)
 
                 if check_row < max_row and check_col < max_col:
                     var reg_val = c_reg_tile[mma_id, frag_mat_id * 2 + i].cast[
