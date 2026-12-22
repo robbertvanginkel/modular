@@ -1183,10 +1183,11 @@ struct HopperMatmulSM90Kernel[
         Self.pipeline_init()
 
         comptime N = Self.b_layout.static_shape[0]
-        comptime M = Self.a_layout.static_shape[0]
-        comptime NUM_TILES = ceildiv(M, Self.BM) * ceildiv(N, Self.BN)
 
-        comptime workspace_layout = row_major[NUM_TILES, Self.BM, Self.BN]()
+        # The workspace holds one [BM, BN] tile per output tile. Their number
+        # depends on M, which can be dynamic, so describe only the first tile.
+        # The scheduler offsets from it to the tile it reduces.
+        comptime workspace_layout = row_major[1, Self.BM, Self.BN]()
         var reduction_workspace = TileTensor(workspace_ptr, workspace_layout)
 
         comptime CLUSTER_N = Int(Self.cluster_shape[0])
