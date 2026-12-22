@@ -22,6 +22,7 @@ from std.memory.alloc import Layout as AllocLayout
 from layout import Coord, CoordLike, Idx, TileTensor, row_major
 from std.utils.coord import Coord
 from internal_utils import assert_almost_equal, assert_with_measure
+from std.testing import assert_equal
 from std.random import rand
 from internal_utils._measure import relative_difference
 
@@ -116,6 +117,10 @@ def test_matmul_sm90[
     var a_size = M * K
     var b_size = N * K if transpose_b else K * N
     var c_size = M * N
+    # Rows after the output, to detect writes past its end. A kernel can write
+    # at most one block too far.
+    var guard_size = block_tile_shape[0] * cluster_shape[1] * N
+    var guard_value = Scalar[c_type](-4096)
 
     # Host allocations
     var a_host_alloc = alloc(
@@ -127,7 +132,7 @@ def test_matmul_sm90[
     ).into_managed()
     var b_host = b_host_alloc.unsafe_ptr()
     var c_host_alloc = alloc(
-        AllocLayout[Scalar[c_type]](length=c_size)
+        AllocLayout[Scalar[c_type]](length=c_size + guard_size)
     ).into_managed()
     var c_host = c_host_alloc.unsafe_ptr()
     var c_host_ref_alloc = alloc(
@@ -138,7 +143,7 @@ def test_matmul_sm90[
     # Device allocations
     var a_dev_buffer = ctx.enqueue_create_buffer[a_type](a_size)
     var b_dev_buffer = ctx.enqueue_create_buffer[b_type](b_size)
-    var c_dev_buffer = ctx.enqueue_create_buffer[c_type](c_size)
+    var c_dev_buffer = ctx.enqueue_create_buffer[c_type](c_size + guard_size)
     var c_dev_ref_buffer = ctx.enqueue_create_buffer[c_type](c_size)
 
     # Construct TileTensors for device buffers
@@ -162,6 +167,7 @@ def test_matmul_sm90[
     # Move operands to the Device
     ctx.enqueue_copy(a_dev_buffer, a_host)
     ctx.enqueue_copy(b_dev_buffer, b_host)
+    c_dev_buffer.enqueue_fill(guard_value)
 
     comptime BM = block_tile_shape[0]
     comptime BN = block_tile_shape[1]
@@ -304,6 +310,11 @@ def test_matmul_sm90[
         atol=0.0001,
         rtol=rtol,
     )
+
+    for i in range(c_size, c_size + guard_size):
+        assert_equal(
+            c_host[i], guard_value, "the kernel wrote past the last row"
+        )
 
     # Cleanup host pointers
     dealloc(a_host_alloc^)
