@@ -1019,6 +1019,7 @@ struct RegisterToGMemWriter[
             Int(warp_tile_coords_raw[0]), Int(warp_tile_coords_raw[1])
         )
         warp_tile_coords = self.tile_coords.adjust(warp_tile_coords)
+        var max_row = Int(self.max_row)
 
         # Process fragment matrices
         comptime for m_frag, n_frag in std.itertools.product(
@@ -1033,82 +1034,41 @@ struct RegisterToGMemWriter[
             var frag_col = n_frag if not Self.swapAB else m_frag
             var frag_mat_gmem = warp_tile.tile[8, 8](frag_row, frag_col)
 
-            # Bounds of the whole output, not of the destination tile.
-            var max_row = self.max_row
-            var max_col = UInt32(Self.N)
-
             comptime for i in range(2):
-                # Bounds check coordinates, within the whole output
-                # For normal: row = lane_row, col = lane_col * 2 + i
-                # For swapAB: row = lane_col * 2 + i, col = lane_row (transposed)
-                var lane_row_idx = self.thread_info.lane_row
-                var lane_col_idx = self.thread_info.lane_col * 2 + UInt32(i)
-                var check_row = UInt32(
-                    Int(warp_tile_coords[0]) + frag_row * 8
-                ) + (lane_row_idx if not Self.swapAB else lane_col_idx)
-                var check_col = UInt32(
-                    Int(warp_tile_coords[1]) + frag_col * 8
-                ) + (lane_col_idx if not Self.swapAB else lane_row_idx)
+                # Coordinates within the 8x8 fragment
+                # For normal: (lane_row, lane_col * 2 + i)
+                # For swapAB: (lane_col * 2 + i, lane_row) - transposed
+                var lane_row_idx = Int(self.thread_info.lane_row)
+                var lane_col_idx = Int(self.thread_info.lane_col) * 2 + i
+                var store_row = (
+                    lane_row_idx if not Self.swapAB else lane_col_idx
+                )
+                var store_col = (
+                    lane_col_idx if not Self.swapAB else lane_row_idx
+                )
 
-                if check_row < max_row and check_col < max_col:
+                # Coordinates within the whole output, which is what the
+                # output bounds apply to
+                var row = Int(warp_tile_coords[0]) + frag_row * 8 + store_row
+                var col = Int(warp_tile_coords[1]) + frag_col * 8 + store_col
+
+                if row < max_row and col < Self.N:
                     var reg_val = c_reg_tile[mma_id, frag_mat_id * 2 + i].cast[
                         Self.c_type
                     ]()
 
-                    def epilogue_coordinates() {imm} -> Tuple[Int, Int]:
-                        comptime if Self.swapAB:
-                            # In swapAB mode, coordinates are transposed
-                            return (
-                                Int(warp_tile_coords[0])
-                                + Int(
-                                    UInt32(n_frag * 8)
-                                    + self.thread_info.lane_col * 2
-                                    + UInt32(i)
-                                ),
-                                Int(warp_tile_coords[1])
-                                + Int(
-                                    UInt32(m_frag * 8)
-                                    + self.thread_info.lane_row
-                                ),
-                            )
-                        else:
-                            return (
-                                Int(warp_tile_coords[0])
-                                + Int(
-                                    UInt32(m_frag * 8)
-                                    + self.thread_info.lane_row
-                                ),
-                                Int(warp_tile_coords[1])
-                                + Int(
-                                    UInt32(n_frag * 8)
-                                    + self.thread_info.lane_col * 2
-                                    + UInt32(i)
-                                ),
-                            )
-
                     comptime if has_epilogue_fn:
-                        var frag_m, frag_n = epilogue_coordinates()
                         value_epilogue_fn[
                             Self.c_type, type_of(reg_val).length, alignment=1
-                        ]((frag_m, frag_n), reg_val)
+                        ]((row, col), reg_val)
                     else:
                         comptime if has_compute_fn:
-                            var frag_m, frag_n = epilogue_coordinates()
                             reg_val = value_compute_fn[
                                 Self.c_type,
                                 type_of(reg_val).length,
                                 alignment=1,
-                            ]((frag_m, frag_n), reg_val)
+                            ]((row, col), reg_val)
 
-                        # Store coordinates
-                        # For normal: (lane_row, lane_col * 2 + i)
-                        # For swapAB: (lane_col * 2 + i, lane_row) - transposed
-                        var store_row = Int(
-                            lane_row_idx
-                        ) if not Self.swapAB else Int(lane_col_idx)
-                        var store_col = Int(
-                            lane_col_idx
-                        ) if not Self.swapAB else Int(lane_row_idx)
                         frag_mat_gmem[store_row, store_col] = rebind[
                             type_of(frag_mat_gmem[store_row, store_col])
                         ](reg_val)
