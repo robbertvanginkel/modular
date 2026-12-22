@@ -237,3 +237,15 @@ def main() raises:
             num_consumer=2,
             num_pipeline_stages=2,
         ](ctx, Int(1536), Idx[13], Idx[4096])
+
+        # float32 output, M not a multiple of the block size
+        test_matmul_sm90[
+            .bfloat16,
+            .bfloat16,
+            .float32,
+            (1, 1, 1),  # cluster_shape
+            block_tile_shape[2, 64],
+            wgmma_shape[64],
+            num_consumer=2,
+            num_pipeline_stages=4,
+        ](ctx, Int(300), Idx[320], Idx[320])

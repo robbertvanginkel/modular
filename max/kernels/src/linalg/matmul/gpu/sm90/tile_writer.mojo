@@ -284,21 +284,30 @@ struct TileWriterThreadwise[
     ]
     var dst: Self.DstType
     var thread_idx: Int
+    var valid_rows: Int
+    var valid_cols: Int
 
     @inline(.always)
     def __init__(
         out self,
         dst: Self.DstType,
         thread_idx: Int,
+        valid_rows: Int,
+        valid_cols: Int,
     ):
         """Initialize the threadwise tile writer.
 
         Args:
-            dst: Destination tensor in global memory.
+            dst: Destination tile in global memory. It may extend past the
+                last row or column of the output.
             thread_idx: Thread index within the consumer warp group.
+            valid_rows: Number of rows of `dst` inside the output.
+            valid_cols: Number of columns of `dst` inside the output.
         """
         self.dst = dst
         self.thread_idx = thread_idx
+        self.valid_rows = valid_rows
+        self.valid_cols = valid_cols
 
     @inline(.always)
     def write_tile(
@@ -325,76 +334,46 @@ struct TileWriterThreadwise[
             log2_floor(16 // size_of[Self._dtype]()),
         ]()
 
-        comptime if Self.half_tile:
-            if Self.swapAB:
-                comptime threads_per_row = Self.thread_layout.static_shape[1]
-                comptime num_threads = Int(Self.thread_layout.size())
+        # A half tile is half as wide, or half as high if swapAB.
+        comptime half_rows = Self.half_tile and Self.swapAB
+        comptime half_cols = Self.half_tile and not Self.swapAB
+        comptime dst_height = Self.dst_layout.static_shape[0] // (
+            2 if half_rows else 1
+        )
+        comptime dst_width = Self.dst_layout.static_shape[1] // (
+            2 if half_cols else 1
+        )
+        comptime threads_per_row = Self.thread_layout.static_shape[1] // (
+            2 if half_cols else 1
+        )
+        comptime copy_layout = row_major[
+            Self.thread_layout.static_shape[0] // (2 if half_rows else 1),
+            threads_per_row,
+        ]()
 
-                comptime dst_height = Self.dst_layout.static_shape[0] // 2
-                comptime dst_width = Self.dst_layout.static_shape[1]
-
-                # Slice both source and destination to half height internally
-                var masked_src = src[:dst_height, :dst_width]
-
-                var masked_dst = self.dst[:dst_height, :dst_width]
-
-                var casted_thread_idx = self.thread_idx
-
-                var rows = Int(self.dst.dim[0]())
-                var cols = Int(self.dst.dim[1]()) // Self.simd_size
-
-                var row_check = casted_thread_idx // threads_per_row < rows
-                var col_check = (casted_thread_idx % threads_per_row) < cols
-
-                comptime half_thread_layout = row_major[
-                    Self.thread_layout.static_shape[0] // 2,
-                    Self.thread_layout.static_shape[1],
-                ]()
-
-                if row_check and col_check:
-                    copy_sram_to_dram[
-                        thread_layout=half_thread_layout,
-                        swizzle=swizzle,
-                    ](
-                        masked_dst.vectorize[1, Self.simd_size](),
-                        masked_src.vectorize[1, Self.simd_size](),
-                    )
-
-            else:
-                # Handle masked x2 case - write only half the tile width
-                # Get compile-time layout dimensions
-                comptime dst_height = Self.dst_layout.static_shape[0]
-                comptime dst_width = Self.dst_layout.static_shape[1] // 2
-
-                # Slice both source and destination to half width internally
-                var masked_src = src[:dst_height, :dst_width]
-
-                var masked_dst = self.dst[:dst_height, :dst_width]
-
-                # Compute half-width thread layout
-                comptime half_thread_layout = row_major[
-                    Self.thread_layout.static_shape[0],
-                    Self.thread_layout.static_shape[1] // 2,
-                ]()
-
-                # Only first half of threads participate
-                comptime num_threads = Self.thread_layout.size()
-                if self.thread_idx < (num_threads // 2):
-                    copy_sram_to_dram[
-                        thread_layout=half_thread_layout,
-                        swizzle=swizzle,
-                    ](
-                        masked_dst.vectorize[1, Self.simd_size](),
-                        masked_src.vectorize[1, Self.simd_size](),
-                    )
-        else:
-            # Normal case - write full tile
+        # `tile` keeps the shape static, which the copy needs to know how many
+        # vectors each thread stores. Slicing with `[:dst_height, :dst_width]`
+        # makes it dynamic.
+        #
+        # Each thread stores one column of vectors, so a thread past the last
+        # valid column has nothing to store. `masked` bounds the rows.
+        if (
+            self.thread_idx < copy_layout.size()
+            and (self.thread_idx % threads_per_row) * Self.simd_size
+            < self.valid_cols
+        ):
             copy_sram_to_dram[
-                thread_layout=Self.thread_layout,
+                thread_layout=copy_layout,
                 swizzle=swizzle,
+                masked=True,
             ](
-                self.dst.vectorize[1, Self.simd_size](),
-                src.vectorize[1, Self.simd_size](),
+                self.dst.tile[dst_height, dst_width](Coord(0, 0)).vectorize[
+                    1, Self.simd_size
+                ](),
+                src.tile[dst_height, dst_width](Coord(0, 0)).vectorize[
+                    1, Self.simd_size
+                ](),
+                self.valid_rows,
             )
 
 
@@ -837,9 +816,13 @@ struct RegisterToGMemWriter[
     ):
         """Direct vectorized copy without transformations."""
         # Get the warp's portion of the tile
-        var warp_tile = self.dst.tile[
+        var warp_tile, warp_tile_coords, _ = self.dst.tile_with_offset[
             Int(Self.wgmma_shape[0]) // 4, Int(Self.wgmma_shape[1])
         ](Coord(m_mma * 4 + self.thread_info.warp_id, n_mma))
+
+        var warp_coords = self.tile_coords.adjust(
+            Coord(Int(warp_tile_coords[0]), Int(warp_tile_coords[1]))
+        )
 
         # Get the corresponding register fragment
         var c_frag = c_reg_tile.tile[1, Self.c_frag_size](mma_id, 0)
@@ -848,6 +831,7 @@ struct RegisterToGMemWriter[
         copy_local_to_dram[row_major[8, 4]()](
             warp_tile.vectorize[1, 2](),
             c_frag.vectorize[1, 2](),
+            valid_rows=Int(self.max_row) - Int(warp_coords[0]),
         )
 
     @inline(.always)

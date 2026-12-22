@@ -521,6 +521,8 @@ struct MatmulTileWriter[
                     ](
                         workgroup_tile.address_space_cast[.generic](),
                         self.local_thread_idx,
+                        valid_rows=max(0, Int(max_row) - global_coords[0]),
+                        valid_cols=max(0, Int(max_col) - global_coords[1]),
                     )
 
                     threadwise_writer.write_tile(self.smem_tile, (0, 0))
