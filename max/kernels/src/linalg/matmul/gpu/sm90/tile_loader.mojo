@@ -34,6 +34,7 @@ from layout import (
     TensorLayout,
     TensorEngine,
     TileTensor,
+    row_major,
 )
 from max.gpu.memory import (
     async_copy,
@@ -425,10 +426,13 @@ struct TileLoaderCPAsync[
         # Materialize an exact, any-origin destination tile from the raw
         # pointer (non-vectorized `DefaultEngine[element_width=1]`), then vectorize it.
         # Vectorized tiles cannot be reconstructed directly from a pointer.
+        # The nested shared memory layout is contiguous and row-major because
+        # the tile is one swizzle width wide (see `build_cpasync_loaders`), so
+        # view it as a flat [BM, BN] tile to match the source.
         var dst_exact = TileTensor[
             mut=True,
             Self._dtype,
-            LayoutType=type_of(dst).LayoutType,
+            LayoutType=type_of(row_major[BM, BN]()),
             origin=MutAnyOrigin,
             address_space=.shared,
             linear_idx_type=type_of(dst).linear_idx_type,
@@ -436,13 +440,18 @@ struct TileLoaderCPAsync[
             dst._storage.as_unsafe_any_origin().unsafe_bitcast[
                 Scalar[Self._dtype]
             ](),
-            dst.layout,
+            row_major[BM, BN](),
         )
         var dst_vec = dst_exact.vectorize[1, Self.vector_size]()
         async_copy_with_bound_check[
             Self.thread_layout,
             Self.swizzle_mode,
-        ](a_gmem_tile, dst_vec)
+        ](
+            a_gmem_tile,
+            dst_vec,
+            valid_rows=Int(self.src.dim[0]()) - coords[0] * BM,
+            valid_cols=Int(self.src.dim[1]()) - coords[1] * BN,
+        )
 
 
 @inline(.always)
@@ -476,6 +485,8 @@ def async_copy_with_bound_check[
         Engine=DefaultEngine[element_width=dst_element_width],
         ...,
     ],
+    valid_rows: Int,
+    valid_cols: Int,
 ):
     """Helper function for cp.async with boundary checking.
 
@@ -499,6 +510,10 @@ def async_copy_with_bound_check[
     Args:
         src: Source tensor fragment in global memory.
         dst: Destination tensor fragment in shared memory.
+        valid_rows: Number of rows of `src` inside the source matrix. `src` has
+            the full tile shape, so it can extend past the matrix.
+        valid_cols: Number of columns of `src` inside the source matrix, in
+            scalars rather than vectors.
     """
     comptime assert src.rank == 2, "Global memory tile must be rank 2."
 
@@ -524,8 +539,8 @@ def async_copy_with_bound_check[
 
     # Source matrix bounds for boundary checking
     comptime src_stride0 = src_layout.static_stride[0]
-    var src_bound0 = Int32(src.dim[0]())
-    var src_bound1 = Int32(src.dim[1]()) * Int32(dst.element_size)
+    var src_bound0 = Int32(valid_rows)
+    var src_bound1 = Int32(valid_cols)
 
     # Calculate base coordinates for this thread's destination fragment
     var dst_frag_offset = (

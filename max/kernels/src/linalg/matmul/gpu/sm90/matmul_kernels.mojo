@@ -767,6 +767,11 @@ struct HopperMatmulSM90Kernel[
             Self.b_engine,
         ],
     ]:
+        comptime assert (
+            Self.BK * size_of[Self.a_type]() == Self.a_swizzle.bytes()
+            and Self.BK * size_of[Self.b_type]() == Self.b_swizzle.bytes()
+        ), "cp.async loads require BK to be one swizzle width"
+
         var a_loader = TileLoaderCPAsync[
             Self.a_type,
             Self.a_layout,
