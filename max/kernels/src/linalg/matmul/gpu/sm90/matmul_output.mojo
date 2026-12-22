@@ -44,7 +44,6 @@ from ....utils import (
     no_compute_fn,
     no_epilogue_fn,
 )
-from std.collections import OptionalReg
 from .tile_writer import (
     TileWriterTMA,
     TileWriterThreadwise,
@@ -298,15 +297,11 @@ struct MatmulTileWriter[
             tile_slice_m, tile_slice_n
         ](Coord(coord_m, coord_n))
 
-        var tile_coords: Optional[TileCoordinates] = None
-        var max_row: OptionalReg[UInt32] = None
-
-        comptime if has_epilogue_fn or has_compute_fn:
-            tile_coords = TileCoordinates(
-                Coord(Int(tile_origin[0]), Int(tile_origin[1])),
-                Coord(Int(consumer_coords[0]), Int(consumer_coords[1])),
-            )
-            max_row = UInt32(self.tensor.dim[0]())
+        var tile_coords = TileCoordinates(
+            Coord(Int(tile_origin[0]), Int(tile_origin[1])),
+            Coord(Int(consumer_coords[0]), Int(consumer_coords[1])),
+        )
+        var max_row = UInt32(self.tensor.dim[0]())
 
         var reg_writer = RegisterToGMemWriter[
             wgmma_shape=Self.wgmma_shape,
