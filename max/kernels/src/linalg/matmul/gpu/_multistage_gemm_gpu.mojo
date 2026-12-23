@@ -1397,15 +1397,17 @@ def _multistage_gemm_kernel_impl[
                     accum_smem_warp_tile.vectorize[1, simd_size](),
                 )
             else:
-                # The warp tile runs past the last row of C, so bound the
-                # store by the rows left. Written whole, the tile lands past
-                # the end of C, or in split-K in the next partition's slab.
+                # The warp tile runs past the last row or column of C, so bound
+                # the store by the rows and columns left. Written whole, extra
+                # rows land past the end of C, or in split-K in the next
+                # partition's slab, and extra columns land in the next row.
                 copy_sram_to_dram[
                     thread_layout=warp_layout, swizzle=swizzle, masked=True
                 ](
                     c_gmem_warp_tile.vectorize[1, simd_size](),
                     accum_smem_warp_tile.vectorize[1, simd_size](),
                     dst_num_valid_rows=max(0, M - warp_row),
+                    dst_num_valid_cols=max(0, N - warp_col),
                 )
 
     # AMD distributes each thread's fragment down a column, four rows at a
