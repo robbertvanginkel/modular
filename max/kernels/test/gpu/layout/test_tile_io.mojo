@@ -485,12 +485,14 @@ def masked_shared_to_generic_kernel[
     src_ptr: MutPointer[Scalar[src_dtype], src_origin],
     dst_ptr: MutPointer[Scalar[dst_dtype], dst_origin],
     valid_rows: Int32,
+    valid_cols: Int32,
 ):
-    """Roundtrip GENERIC -> SHARED -> masked GENERIC with a runtime row count.
+    """Roundtrip GENERIC -> SHARED -> masked GENERIC with runtime bounds.
 
-    The destination tile is statically shaped and the runtime `valid_rows` is
-    passed as the bound, so the masked
-    `SharedToGenericTileCopier` must leave every row at or past it untouched.
+    The destination tile is statically shaped and the runtime `valid_rows` and
+    `valid_cols` are passed as bounds, so the masked
+    `SharedToGenericTileCopier` must leave every row and every vector at or
+    past them untouched.
     When `src_dtype` is FP32 and `dst_dtype` is BF16 the copy also downcasts.
     """
     comptime thread_layout = row_major(Idx[4], Idx[2])
@@ -519,6 +521,7 @@ def masked_shared_to_generic_kernel[
             dst.vectorize[1, _MASK_VEC](),
             smem.vectorize[1, _MASK_VEC](),
             Int(valid_rows),
+            Int(valid_cols),
         )
     else:
         GenericToSharedTileCopier[thread_layout]().copy(
@@ -529,14 +532,23 @@ def masked_shared_to_generic_kernel[
             dst.vectorize[1, _MASK_VEC](),
             smem.vectorize[1, _MASK_VEC](),
             Int(valid_rows),
+            Int(valid_cols),
         )
 
 
 def _run_masked[
     src_dtype: DType, dst_dtype: DType, swizzled: Bool
-](valid_rows: Int, ctx: DeviceContext) raises:
+](valid_rows: Int, ctx: DeviceContext, valid_cols: Int = _MASK_COLS) raises:
     comptime count = _MASK_ROWS * _MASK_COLS
-    print("== masked", src_dtype, "->", dst_dtype, swizzled, valid_rows)
+    print(
+        "== masked",
+        src_dtype,
+        "->",
+        dst_dtype,
+        swizzled,
+        valid_rows,
+        valid_cols,
+    )
 
     var src_host = ctx.enqueue_create_host_buffer[src_dtype](count)
     for i in range(count):
@@ -555,7 +567,14 @@ def _run_masked[
             src_origin=origin_of(src_dev),
             dst_origin=origin_of(dst_dev),
         ]
-    ](src_dev, dst_dev, Int32(valid_rows), grid_dim=(1), block_dim=(8))
+    ](
+        src_dev,
+        dst_dev,
+        Int32(valid_rows),
+        Int32(valid_cols),
+        grid_dim=(1),
+        block_dim=(8),
+    )
 
     var dst_host = ctx.enqueue_create_host_buffer[dst_dtype](count)
     ctx.enqueue_copy(dst_host, dst_dev)
@@ -565,7 +584,8 @@ def _run_masked[
         for c in range(_MASK_COLS):
             var i = r * _MASK_COLS + c
             var expected = Scalar[dst_dtype](_MASK_SENTINEL)
-            if r < valid_rows:
+            # A vector is stored whole if its first column is valid.
+            if r < valid_rows and c // _MASK_VEC * _MASK_VEC < valid_cols:
                 expected = src_host[i].cast[dst_dtype]()
             assert_equal(dst_host[i], expected)
 
@@ -578,6 +598,10 @@ def test_masked_shared_to_generic(ctx: DeviceContext) raises:
         _run_masked[.float32, .bfloat16, False](rows, ctx)
         _run_masked[.float32, .float16, False](rows, ctx)
         _run_masked[.bfloat16, .bfloat16, True](rows, ctx)
+        for cols in [0, 8, 12, 16, 24]:
+            _run_masked[.bfloat16, .bfloat16, False](rows, ctx, cols)
+            _run_masked[.float32, .bfloat16, False](rows, ctx, cols)
+            _run_masked[.bfloat16, .bfloat16, True](rows, ctx, cols)
 
 
 def _run_roundtrip[
