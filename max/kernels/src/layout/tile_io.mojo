@@ -289,9 +289,10 @@ struct SharedToGenericTileCopier[
             beyond `thread_layout.size()` do not participate.
         masked: When `True`, vectors whose destination offset falls at or past
             `valid_rows * row_stride` are not stored, so the valid row count
-            may be smaller than the source tile. Defaults to `False`, which
-            keeps the unmasked behavior. Independently of `masked`, the
-            source may be FP32 with an FP16 or BF16 destination.
+            may be smaller than the source tile. `copy_bounded` can bound the
+            columns too. Defaults to `False`, which keeps the unmasked
+            behavior. Independently of `masked`, the source may be FP32 with an
+            FP16 or BF16 destination.
     """
 
     comptime src_address_space = AddressSpace.shared
@@ -323,9 +324,10 @@ struct SharedToGenericTileCopier[
         dst: TileTensor[mut=True, address_space=Self.dst_address_space, ...],
         src: TileTensor[address_space=Self.src_address_space, ...],
         dst_num_valid_rows: OptionalReg[Int],
+        dst_num_valid_cols: OptionalReg[Int] = None,
     ):
-        """Copies `src` in shared memory into `dst` in generic memory with an
-        optional explicit valid-row bound.
+        """Copies `src` in shared memory into `dst` in generic memory with
+        optional explicit valid-row and valid-column bounds.
 
         The non-swizzled, same-dtype, unmasked path uses `TileTensor.copy`,
         which widens to SIMD stores when the layouts permit. Otherwise the
@@ -342,6 +344,10 @@ struct SharedToGenericTileCopier[
                 is `True`. It overrides `dst.dim[0]()` so the destination can
                 keep a static shape (and therefore the same thread
                 distribution as the source) while the row count is dynamic.
+            dst_num_valid_cols: Valid-column count for the masked bound, in
+                scalars. Vectors that start at or past it are not stored. When
+                `None`, columns are not bounded. Only consulted when `masked`
+                is `True`, and requires a rank-two `dst` with a static width.
         """
         comptime assert dst.dtype == src.dtype or (
             src.dtype == .float32
@@ -414,6 +420,23 @@ struct SharedToGenericTileCopier[
                 var in_bounds = True
                 comptime if Self.masked:
                     in_bounds = dst_idx < dst_idx_bound
+                    if dst_num_valid_cols:
+                        # A flat index walks the rows of this thread's fragment
+                        # first.
+                        comptime thread_cols = Self.thread_layout.static_shape[
+                            1
+                        ]
+                        comptime frag_rows = num_stores_per_thread // (
+                            dst.LayoutType.static_shape[1] // thread_cols
+                        )
+                        var col = (
+                            worker_idx % thread_cols
+                            + (i // frag_rows) * thread_cols
+                        )
+                        in_bounds = (
+                            in_bounds
+                            and col * simd_size < dst_num_valid_cols.value()
+                        )
                 if in_bounds:
                     var src_vec = src_flat.load[alignment=src_align](
                         Coord(src_idx)
@@ -947,6 +970,7 @@ def copy_sram_to_dram[
     dst: TileTensor[mut=True, address_space=.generic, ...],
     src: TileTensor[address_space=.shared, ...],
     dst_num_valid_rows: OptionalReg[Int] = None,
+    dst_num_valid_cols: OptionalReg[Int] = None,
 ):
     """Synchronously copies a tile from SRAM (shared memory) to DRAM (generic).
 
@@ -962,8 +986,9 @@ def copy_sram_to_dram[
             beyond `thread_layout.size()` do not participate.
         masked: When `True`, vectors past `valid_rows * row_stride` are not
             stored, where `valid_rows` is `dst_num_valid_rows` or, when that
-            is `None`, `dst.dim[0]()`. An FP32 source may be downcast to an
-            FP16 or BF16 destination regardless of `masked`.
+            is `None`, `dst.dim[0]()`. Neither are vectors at or past column
+            `dst_num_valid_cols`, if given. An FP32 source may be downcast to
+            an FP16 or BF16 destination regardless of `masked`.
 
     Args:
         dst: Destination tile in generic memory.
@@ -971,13 +996,15 @@ def copy_sram_to_dram[
         dst_num_valid_rows: Explicit valid-row count for the masked bound;
             lets `dst` keep a static shape (and thus the same thread
             distribution as `src`) with a runtime row count.
+        dst_num_valid_cols: Valid-column count for the masked bound, in
+            scalars. Columns are not bounded when `None`.
     """
     SharedToGenericTileCopier[
         thread_layout,
         swizzle=swizzle,
         num_threads=num_threads,
         masked=masked,
-    ]().copy_bounded(dst, src, dst_num_valid_rows)
+    ]().copy_bounded(dst, src, dst_num_valid_rows, dst_num_valid_cols)
 
 
 @inline(.nodebug)
