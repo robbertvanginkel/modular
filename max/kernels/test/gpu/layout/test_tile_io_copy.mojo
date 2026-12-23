@@ -375,6 +375,7 @@ def _bounded_local_to_dram_kernel[
     valid0: Int32,
     valid1: Int32,
     row_stride: Int32,
+    prefix: Int32,
 ):
     comptime thread_layout = row_major[8, 4]()
     var worker = thread_idx.x
@@ -389,7 +390,9 @@ def _bounded_local_to_dram_kernel[
         owner[i + 1] = Float32(warp * 100000 + lane * 1000 + i)
     var local = owner.slice[1 : ROWS + 1]().reshape(row_major[ROWS // 4, 4]())
     var layout = Layout(Coord(Idx[ROWS], Idx[32]), Coord(row_stride, Idx[1]))
-    var offset = 9 + (warp * (ROWS + 4) + 2) * Int(row_stride) + 32
+    var offset = (
+        Int(prefix) + (warp * (ROWS + 4) + 2) * Int(row_stride) + 32
+    )
     var dst = TileTensor[linear_idx_type=.int32](
         dst_ptr.unsafe_offset(offset), layout
     )
@@ -409,17 +412,19 @@ def _check_bounded_local_to_dram[
     ROWS: Int,
     NUM_THREADS: Int = 32,
     SCOPE: ThreadScope = ThreadScope.BLOCK,
-](ctx: DeviceContext, valid0: Int, valid1: Int, stride: Int) raises:
+](
+    ctx: DeviceContext, valid0: Int, valid1: Int, stride: Int, prefix: Int = 9
+) raises:
     print(
         "== bounded_local_to_dram",
         ROWS,
         valid0,
         valid1,
         stride,
+        prefix,
         NUM_THREADS,
         SCOPE,
     )
-    comptime prefix = 9
     comptime suffix = 16
     var size = prefix + 2 * (ROWS + 4) * stride + suffix
     var host = ctx.enqueue_create_host_buffer[.float32](size)
@@ -433,7 +438,9 @@ def _check_bounded_local_to_dram[
     assert_equal(Int(device.unsafe_ptr().unsafe_offset(prefix)) % 4, 0)
     for tile in range(2):
         var offset = prefix + (tile * (ROWS + 4) + 2) * stride + 32
-        assert_equal(Int(device.unsafe_ptr().unsafe_offset(offset)) % 8, 4)
+        assert_equal(
+            Int(device.unsafe_ptr().unsafe_offset(offset)) % 8, prefix % 2 * 4
+        )
     ctx.enqueue_copy(device, host)
     ctx.enqueue_copy(after_device, after_host)
     ctx.enqueue_function[
@@ -450,6 +457,7 @@ def _check_bounded_local_to_dram[
         Int32(valid0),
         Int32(valid1),
         Int32(stride),
+        Int32(prefix),
         grid_dim=1,
         block_dim=64,
     )
@@ -500,6 +508,7 @@ def _check_bounded_local_to_dram[
         valid0,
         valid1,
         stride,
+        prefix,
         NUM_THREADS,
         SCOPE,
     )
@@ -511,6 +520,10 @@ def test_bounded_local_to_dram(ctx: DeviceContext) raises:
         _check_bounded_local_to_dram[32](
             ctx, bound, 32 - bound, 101 if bound % 2 != 0 else 104
         )
+        # An even prefix aligns the tile to whole vectors, unless the row
+        # stride is odd.
+        _check_bounded_local_to_dram[32](ctx, bound, 32 - bound, 104, prefix=8)
+        _check_bounded_local_to_dram[32](ctx, bound, 32 - bound, 101, prefix=8)
     _check_bounded_local_to_dram[32](ctx, 32, 32, 101)
     _check_bounded_local_to_dram[16](ctx, 16, 16, 101)
     _check_bounded_local_to_dram[16](ctx, 9, 7, 104)

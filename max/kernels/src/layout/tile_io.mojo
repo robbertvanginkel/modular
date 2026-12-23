@@ -1027,8 +1027,8 @@ def copy_local_to_dram[
     """Copies register vectors into the valid rows of a generic-memory tile.
 
     Clamps the signed row bound to the destination height. Unlike the
-    unbounded overload, this path uses natural scalar alignment for vector
-    loads and stores, including when every row is valid.
+    unbounded overload, `dst` only needs scalar alignment, but the copy is
+    slower if its base or row stride isn't a multiple of the vector size.
 
     Parameters:
         thread_layout: Canonical row-major, flat rank-two thread layout.
@@ -1086,16 +1086,29 @@ def copy_local_to_dram[
     var thread_row = (worker_idx // thread_cols) % thread_rows
     var thread_col = worker_idx % thread_cols
     comptime fragment_rows = rows // thread_rows
-    comptime for i in range(src.LayoutType.static_product):
-        var row = thread_row + (i % fragment_rows) * thread_rows
-        if row < row_bound:
-            var col = thread_col + (i // fragment_rows) * thread_cols
-            dst._store_storage[alignment=4](
-                dst.layout[linear_idx_type=dst.linear_idx_type](
-                    Coord(row, col)
-                ),
-                rebind[dst.ElementType](src[(i)]),
-            )
+
+    @inline(.always)
+    def store_rows[alignment: Int]() {imm}:
+        comptime for i in range(src.LayoutType.static_product):
+            var row = thread_row + (i % fragment_rows) * thread_rows
+            if row < row_bound:
+                var col = thread_col + (i // fragment_rows) * thread_cols
+                dst._store_storage[alignment=alignment](
+                    dst.layout[linear_idx_type=dst.linear_idx_type](
+                        Coord(row, col)
+                    ),
+                    rebind[dst.ElementType](src[(i)]),
+                )
+
+    # Scalar alignment splits each vector store in two, so only use it when
+    # the tile isn't aligned to whole vectors.
+    var is_aligned = (
+        Int(dst.unsafe_ptr()) % 8 == 0 and Int(dst.dynamic_stride(0)) % 2 == 0
+    )
+    if is_aligned:
+        store_rows[8]()
+    else:
+        store_rows[4]()
 
 
 @inline(.nodebug)
