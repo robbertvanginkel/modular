@@ -14,6 +14,7 @@
 from max.gpu.host import DeviceContext, FuncAttribute
 from std.math import ceildiv
 from std.random import rand
+from std.testing import assert_true
 
 from internal_utils import assert_almost_equal
 from layout import (
@@ -102,9 +103,13 @@ def multistage_gemm_run[
     `num_k_partitions > 1` the split-K path stages the partials in an fp32
     workspace, so a half-precision C exercises the fp32-output kernel. With
     `runtime_k` the K extent of A and B is dynamic, as the split-K partitions
-    are, which makes both operand copies masked.
+    are, which makes both operand copies masked. C is followed by guard
+    elements, which the kernel must leave alone: when N is not a multiple of
+    the block tile, the last row's spill past column N lands there.
     """
     comptime transpose_b = True
+    # At least the 256 columns of the block tile.
+    comptime guard_size = 256
 
     print(
         t"M: {M} N: {N} K: {K} {in_type} -> {out_type} use_epilogue:"
@@ -120,7 +125,9 @@ def multistage_gemm_run[
 
     var a_host_ptr = ctx.enqueue_create_host_buffer[in_type](M * K)
     var b_host_ptr = ctx.enqueue_create_host_buffer[in_type](N * K)
-    var c_host_ptr = ctx.enqueue_create_host_buffer[out_type](M * N)
+    var c_host_ptr = ctx.enqueue_create_host_buffer[out_type](
+        M * N + guard_size
+    )
     var c_host_ref_ptr = ctx.enqueue_create_host_buffer[out_type](M * N)
 
     var a_host = TileTensor(a_host_ptr, a_shape)
@@ -130,7 +137,7 @@ def multistage_gemm_run[
 
     var a_device = ctx.enqueue_create_buffer[in_type](M * K)
     var b_device = ctx.enqueue_create_buffer[in_type](N * K)
-    var c_device = ctx.enqueue_create_buffer[out_type](M * N)
+    var c_device = ctx.enqueue_create_buffer[out_type](M * N + guard_size)
     var c_device_ref = ctx.enqueue_create_buffer[out_type](M * N)
 
     var a_tensor = TileTensor(a_device, a_shape)
@@ -141,6 +148,9 @@ def multistage_gemm_run[
     rand(a_host.as_span())
     rand(b_host.as_span())
     _ = c_host.fill(0)
+    var guard_value = Scalar[out_type](7)
+    for i in range(guard_size):
+        c_host_ptr[M * N + i] = guard_value
     _ = c_host_ref.fill(0)
 
     ctx.enqueue_copy(a_device, a_host_ptr)
@@ -223,6 +233,12 @@ def multistage_gemm_run[
     ctx.enqueue_copy(c_host_ptr, c_device)
     ctx.enqueue_copy(c_host_ref_ptr, c_device_ref)
     ctx.synchronize()
+
+    for i in range(guard_size):
+        assert_true(
+            c_host_ptr[M * N + i].cast[.float32]() == 7,
+            String(t"wrote past the end of C at element {i} of the guard"),
+        )
 
     comptime if out_type.is_float8():
         # The host has no fp8 arithmetic, so compare in fp32. e4m3 keeps 3
@@ -314,6 +330,27 @@ def main() raises:
             ](ctx)
             multistage_gemm_run[
                 M=130, N=512, K=512, in_type=.bfloat16, out_type=.float32
+            ](ctx)
+            # The staged half-precision store with a partial trailing block,
+            # which must not write the columns past N: they are the start of
+            # the next row. Direct, through the split-K workspace, and with a
+            # partial last row tile. 151936 is Qwen3's vocab.
+            multistage_gemm_run[
+                M=64, N=128, K=128, in_type=.bfloat16, out_type=.bfloat16
+            ](ctx)
+            multistage_gemm_run[
+                M=130, N=384, K=512, in_type=.bfloat16, out_type=.bfloat16
+            ](ctx)
+            multistage_gemm_run[
+                M=4, N=151936, K=128, in_type=.bfloat16, out_type=.bfloat16
+            ](ctx)
+            multistage_gemm_run[
+                M=130,
+                N=384,
+                K=512,
+                in_type=.bfloat16,
+                out_type=.bfloat16,
+                num_k_partitions=2,
             ](ctx)
             multistage_gemm_run[M=130, N=512, K=512, runtime_k=True](ctx)
             multistage_gemm_run[
