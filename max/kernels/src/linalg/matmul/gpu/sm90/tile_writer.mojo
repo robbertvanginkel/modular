@@ -343,25 +343,15 @@ struct TileWriterThreadwise[
         comptime dst_width = Self.dst_layout.static_shape[1] // (
             2 if half_cols else 1
         )
-        comptime threads_per_row = Self.thread_layout.static_shape[1] // (
-            2 if half_cols else 1
-        )
         comptime copy_layout = row_major[
             Self.thread_layout.static_shape[0] // (2 if half_rows else 1),
-            threads_per_row,
+            Self.thread_layout.static_shape[1] // (2 if half_cols else 1),
         ]()
 
         # `tile` keeps the shape static, which the copy needs to know how many
         # vectors each thread stores. Slicing with `[:dst_height, :dst_width]`
         # makes it dynamic.
-        #
-        # Each thread stores one column of vectors, so a thread past the last
-        # valid column has nothing to store. `masked` bounds the rows.
-        if (
-            self.thread_idx < copy_layout.size()
-            and (self.thread_idx % threads_per_row) * Self.simd_size
-            < self.valid_cols
-        ):
+        if self.thread_idx < copy_layout.size():
             copy_sram_to_dram[
                 thread_layout=copy_layout,
                 swizzle=swizzle,
@@ -374,6 +364,7 @@ struct TileWriterThreadwise[
                     1, Self.simd_size
                 ](),
                 self.valid_rows,
+                self.valid_cols,
             )
 
 

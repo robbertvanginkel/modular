@@ -349,6 +349,9 @@ struct SharedToGenericTileCopier[
                 `None`, columns are not bounded. Only consulted when `masked`
                 is `True`, and requires a rank-two `dst` with a static width.
         """
+        comptime assert (
+            src.LayoutType.shape_known
+        ), "src needs a static shape, to know how many vectors a thread copies"
         comptime assert dst.dtype == src.dtype or (
             src.dtype == .float32
             and (dst.dtype == .float16 or dst.dtype == .bfloat16)
